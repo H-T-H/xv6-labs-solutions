@@ -140,6 +140,11 @@ found:
     return 0;
   }
 
+  char *pa = kalloc();
+  mappages(p->pagetable, USYSCALL, PGSIZE, (uint64)pa, PTE_R | PTE_U);
+  struct usyscall *u = (struct usyscall *)pa;
+  u->pid = p->pid;
+
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -212,6 +217,7 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
+  uvmunmap(pagetable, USYSCALL, 1, 1);
   uvmfree(pagetable, sz);
 }
 
