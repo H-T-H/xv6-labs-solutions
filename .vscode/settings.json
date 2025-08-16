@@ -1,0 +1,13 @@
+{
+    "python-envs.defaultEnvManager": "ms-python.python:system",
+    "python-envs.pythonProjects": [],
+    "files.associations": {
+        "*.py": "python",
+        "types.h": "c",
+        "user.h": "c",
+        "fcntl.h": "c",
+        "riscv.h": "c",
+        "memlayout.h": "c",
+        "param.h": "c"
+    }
+}

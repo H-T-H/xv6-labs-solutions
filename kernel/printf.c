@@ -176,3 +176,18 @@ printfinit(void)
   initlock(&pr.lock, "pr");
   pr.locking = 1;
 }
+
+void
+backtrace()
+{
+  printf("backtrace:\n");
+
+  uint64 fp = r_fp();
+  uint64 stack_bottom = PGROUNDDOWN(fp);
+  uint64 stack_top = PGROUNDDOWN(fp) + PGSIZE;
+  while(fp >= stack_bottom && fp < stack_top){
+    uint64 return_addr = *(uint64 *)(fp - 8);
+    printf("%p\n", (void *)return_addr);
+    fp = *(uint64 *)(fp - 16);
+  }
+}
