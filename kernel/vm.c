@@ -315,7 +315,6 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
@@ -323,12 +322,15 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     if((*pte & PTE_V) == 0)
       panic("uvmcopy: page not present");
     pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
+    //检查标志位
+    if(*pte & PTE_W){//如果可写
+      //修改父进程标志位
+      *pte &= ~PTE_W;
+      *pte |= PTE_COW;
+    }
+    flags = PTE_FLAGS(*pte);//子进程复制父进程
+    incref((void*)pa);//计数器+1
+    if(mappages(new, i, PGSIZE, (uint64)pa, flags) != 0){//直接映射
       goto err;
     }
   }
@@ -366,9 +368,21 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     if(va0 >= MAXVA)
       return -1;
     pte = walk(pagetable, va0, 0);
-    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 ||
-       (*pte & PTE_W) == 0)
+    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
       return -1;
+    if((*pte & PTE_W) == 0){
+      if((*pte & PTE_COW) == 0){
+        return -1;
+      } else{//执行cow所需的命令
+        uint64 pa_old = PTE2PA(*pte);
+        uint flags = PTE_FLAGS(*pte);
+        char *mem = kalloc();
+        memmove(mem, (char*)pa_old, PGSIZE);
+        kfree((void*)pa_old);
+        uint new_flags = (flags | PTE_W) & ~PTE_COW;
+        *pte = PA2PTE(mem) | new_flags;
+      }
+    }
     pa0 = PTE2PA(*pte);
     n = PGSIZE - (dstva - va0);
     if(n > len)

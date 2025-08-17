@@ -65,6 +65,50 @@ usertrap(void)
     intr_on();
 
     syscall();
+  } else if(r_scause() == 15){//处理写缺页
+    uint64 va = r_stval();
+    struct proc *p = myproc();
+
+    if (va >= p->sz) {//避免超出范围，walk函数接受超出范围的va会导致panic
+      setkilled(p);
+      goto end_trap;
+    }
+
+    va = PGROUNDDOWN(va);
+    pte_t *pte = walk(p->pagetable, va, 0);
+
+    if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0) {
+      setkilled(p);
+      goto end_trap;
+    }
+
+    if ((*pte & PTE_COW) == 0) {
+      setkilled(p);
+      goto end_trap;
+    }
+
+    uint64 pa_old = PTE2PA(*pte);
+    uint flags = PTE_FLAGS(*pte);
+    
+    char *mem = kalloc();
+    if (mem == 0) {
+      printf("usertrap: out of memory\n");
+      setkilled(p);
+      goto end_trap;
+    }
+
+    memmove(mem, (char *)pa_old, PGSIZE);
+
+    uvmunmap(p->pagetable, va, 1, 1);
+
+    flags |= PTE_W;
+    flags &= ~PTE_COW;
+
+    if (mappages(p->pagetable, va, PGSIZE, (uint64)mem, flags) != 0) {
+      kfree(mem);
+      setkilled(p);
+      goto end_trap;
+    }
   } else if((which_dev = devintr()) != 0){
     // ok
   } else {
@@ -73,11 +117,11 @@ usertrap(void)
     setkilled(p);
   }
 
-  if(killed(p))
+end_trap:
+  if (killed(p))
     exit(-1);
 
-  // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
+  if (which_dev == 2)
     yield();
 
   usertrapret();

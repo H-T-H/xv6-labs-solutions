@@ -21,13 +21,28 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
+  char ref_counts[(PHYSTOP)/PGSIZE];
+  struct spinlock ref_lock;
 } kmem;
 
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&kmem.ref_lock, "kmem");
+  for(int i = 0; i < (PHYSTOP)/PGSIZE; i++){
+    kmem.ref_counts[i] = 1;//因为freerange会调用kfree将计数-1,所以设置为1.
+  }
   freerange(end, (void*)PHYSTOP);
+}
+
+//添加一次引用
+void
+incref(void* pa)
+{
+  acquire(&kmem.ref_lock);
+  kmem.ref_counts[(uint64)pa/PGSIZE]++;
+  release(&kmem.ref_lock);
 }
 
 void
@@ -51,15 +66,23 @@ kfree(void *pa)
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
-  // Fill with junk to catch dangling refs.
-  memset(pa, 1, PGSIZE);
-
-  r = (struct run*)pa;
-
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  acquire(&kmem.ref_lock);
+  if(kmem.ref_counts[(uint64)pa/PGSIZE] <= 0){
+    panic("kfree: ref count is 0");
+  }
+  kmem.ref_counts[(uint64)pa/PGSIZE]--;//引用-1
+  int count = kmem.ref_counts[(uint64)pa/PGSIZE];
+  release(&kmem.ref_lock);
+  if(count == 0){//如果已无引用
+    memset(pa, 1, PGSIZE);
+    r = (struct run*)pa;
+    acquire(&kmem.lock);
+    r->next = kmem.freelist;
+    kmem.freelist = r;
+    release(&kmem.lock);
+  } else{
+    return;
+  }
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -72,8 +95,10 @@ kalloc(void)
 
   acquire(&kmem.lock);
   r = kmem.freelist;
-  if(r)
+  if(r){
     kmem.freelist = r->next;
+    incref(r);//引用计数+1
+  }
   release(&kmem.lock);
 
   if(r)
