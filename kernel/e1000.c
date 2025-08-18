@@ -94,28 +94,65 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(char *buf, int len)
 {
-  //
-  // Your code here.
-  //
-  // buf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after send completes.
-  //
-
-  
+  acquire(&e1000_lock);
+  //获取寄存器内容
+  uint index = regs[E1000_TDT];
+  struct tx_desc *desc = &tx_ring[index];
+  if((desc->status & E1000_TXD_STAT_DD) == 0){//没有设置说明还没有完成之前的传输请求
+    release(&e1000_lock);
+    return -1;
+  }
+  if(tx_bufs[index])//如果有上次遗留的页面则释放
+    kfree(tx_bufs[index]);
+  tx_bufs[index] = buf;
+  desc->addr = (uint64)buf;
+  desc->cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  desc->status = 0;
+  desc->length = len;
+  regs[E1000_TDT] = (index + 1) % TX_RING_SIZE;//+1并取模
+  release(&e1000_lock);
   return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver a buf for each packet (using net_rx()).
-  //
+  int count = 0;//记录这次需要发送多少个数据包
+  struct{
+    int length;
+    uint64 addr;
+  }data[RX_RING_SIZE];//取出的数据存放在这个数组里
 
+  acquire(&e1000_lock);
+  //先循环取出数据
+  uint index = (regs[E1000_RDT] + 1) % RX_RING_SIZE;//第一个检查的索引
+  struct rx_desc *desc = &rx_ring[index];
+  while((desc->status & E1000_RXD_STAT_DD)){//循环取出所有环中的数据包
+    if(count > 16){//超过16个包,跳出循环.
+      break;
+    }
+    data[count].addr = desc->addr;//复制数据地址
+    data[count].length = desc->length;//复制数据长度
+    count++;
+
+    //申请新页替换发送出去的数据包
+    char *mem = kalloc();
+    desc->addr = (uint64)mem;
+    desc->status = 0;//status位清零
+    
+    //更新RDT寄存器
+    regs[E1000_RDT] = index;
+
+    //更新desc
+    index = (index + 1) % RX_RING_SIZE;
+    desc = &rx_ring[index];
+  }
+  release(&e1000_lock);
+
+  //循环提交数据包
+  for(int i = 0; i < count; i++){
+    net_rx((char*)data[i].addr, data[i].length);
+  }
 }
 
 void

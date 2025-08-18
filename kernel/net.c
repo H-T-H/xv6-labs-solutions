@@ -17,12 +17,27 @@ static uint32 local_ip = MAKE_IP_ADDR(10, 0, 2, 15);
 // qemu host's ethernet address.
 static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
+struct {
+  struct spinlock lock;
+  int in_use;           // 标记这个socket是否已被bind
+
+  char *buf[16];
+  int r_idx;            //读指针 (recv 从这里读)
+  int w_idx;            //写指针 (ip_rx 从这里写)
+  int count;            //计数器  描述缓冲区使用情况
+}socks[65536];
+
+
 static struct spinlock netlock;
 
 void
 netinit(void)
 {
   initlock(&netlock, "netlock");
+  for(int i = 0; i < 65536; i++){
+    socks[i].in_use = 0;
+    initlock(&socks[i].lock, "portlock");
+  }
 }
 
 
@@ -34,11 +49,23 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
-
-  return -1;
+  int port;
+  argint(0,&port);
+  acquire(&socks[port].lock);
+  if(socks[port].in_use){//已经被绑定了
+    printf("port: %d is been binded\n", port);
+    release(&socks[port].lock);
+    return -1;
+  } else{
+    //绑定端口并且分配该端口对应的缓冲区
+    
+    socks[port].in_use = 1;
+    socks[port].r_idx = 0;
+    socks[port].w_idx = 0;
+    socks[port].count = 0;
+  }
+  release(&socks[port].lock);
+  return 0;
 }
 
 //
@@ -74,10 +101,60 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  //初始化并获取获取参数
+  int dport;
+  uint64 src, sport, buf;
+  int maxlen;
+  argint(0, &dport);
+  argaddr(1, &src);
+  argaddr(2, &sport);
+  argaddr(3, &buf);
+  argint(4, &maxlen);
+
+  int len;//最终写入的长度
+  pagetable_t pagetable= myproc()->pagetable;
+
+  acquire(&socks[dport].lock);
+  while(socks[dport].count == 0){//如果缓冲区为空，则睡眠等待
+    sleep(&socks[dport], &socks[dport].lock);
+  }
+
+  //检查端口是否被绑定
+  if(!socks[dport].in_use){//没被绑定
+    release(&socks[dport].lock);
+    return -1;
+  }
+
+  
+  int index = socks[dport].r_idx;//读指针
+  struct eth *eth = (struct eth*)socks[dport].buf[index];//获取eth数据包
+  struct ip *ip = (struct ip*)((char*)eth + sizeof(struct eth));
+
+  char *udp_addr = (char*)ip + sizeof(struct ip);//将指针指向udp数据包开头
+  struct udp *udp = (struct udp *) udp_addr;//转换成udp
+  
+  char *payload = (char*)udp + sizeof(struct udp);//载荷的起始地址
+  if(ntohs(udp->ulen) - sizeof(struct udp) > maxlen){//计算最终写入的载荷长度
+    len = maxlen;
+  } else{
+    len = ntohs(udp->ulen) - sizeof(struct udp);
+  }
+
+  uint32 ip_src = ntohl(ip->ip_src);
+  uint16 udp_sport = ntohs(udp->sport);
+
+
+  copyout(pagetable, src, (char*)&ip_src, sizeof(uint32));//将源ip写入到src
+  copyout(pagetable, sport, (char*)&udp_sport, sizeof(uint16));//将udp源端口写入到sport
+  copyout(pagetable, buf, payload, len);//载荷写入buf
+
+  kfree(eth);
+  socks[dport].buf[index] = 0;
+  socks[dport].r_idx = (socks[dport].r_idx + 1) % 16;
+  socks[dport].count--;
+
+  release(&socks[dport].lock);
+  return len;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -187,11 +264,39 @@ ip_rx(char *buf, int len)
   if(seen_ip == 0)
     printf("ip_rx: received an IP packet\n");
   seen_ip = 1;
-
-  //
-  // Your code here.
-  //
+//假设只有udp
+  short dport;
   
+  //处理数据包
+  char *ip_addr = buf + sizeof(struct eth);//将指针指向ip数据包开头
+  char *udp_addr = ip_addr + sizeof(struct ip);//将指针指向udp数据包开头
+
+  struct udp *udp = (struct udp *) udp_addr;//转换成udp
+  dport = ntohs(udp->dport);
+
+  acquire(&socks[dport].lock);
+
+  //检查端口是否已被bind
+  if(!socks[dport].in_use){//没被绑定,直接返回
+    printf("port: %d is not been binded\n", dport);
+    release(&socks[dport].lock);
+    kfree(buf);
+    return;
+  }
+
+  if(socks[dport].count == 16){//缓冲区已满,直接return
+    release(&socks[dport].lock);
+    kfree(buf);
+    return;
+  }
+
+  int index = socks[dport].w_idx;//缓冲区索引
+  socks[dport].buf[index] =  buf;//将eth数据包头指针复制到缓冲区
+  socks[dport].w_idx = (socks[dport].w_idx + 1) % 16;//写指针+1
+  socks[dport].count++;//缓冲区使用数量+1
+
+  wakeup(&socks[dport]);//唤醒receive
+  release(&socks[dport].lock);//释放锁
 }
 
 //
