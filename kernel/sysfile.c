@@ -3,7 +3,6 @@
 // Mostly argument checking, since we don't trust
 // user code, and calls into file.c and fs.c.
 //
-
 #include "types.h"
 #include "riscv.h"
 #include "defs.h"
@@ -15,6 +14,35 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "buf.h"
+
+
+struct inode *
+symlink_helper(struct inode *ip,int depth){
+  if(depth > 10){//超出了递归最大限制，返回一个错误
+    iunlockput(ip);
+    return 0;
+  }
+  if(ip->type != T_SYMLINK){
+    return ip;
+  }
+  char path[MAXPATH];
+  struct inode *new_ip;
+
+  int n = readi(ip, 0, (uint64)path, 0, MAXPATH);
+  path[n] = 0;
+
+  iunlockput(ip);
+
+  new_ip = namei(path);//path转inode
+  if(new_ip){
+    ilock(new_ip);//锁住新inode
+  } else{
+    return 0;
+  }
+  
+  return symlink_helper(new_ip, depth+1);
+}
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -328,6 +356,14 @@ sys_open(void)
       return -1;
     }
     ilock(ip);
+    if(ip->type == T_SYMLINK && (omode & O_NOFOLLOW) == 0){//递归查找指向的文件
+      struct inode *final_ip = symlink_helper(ip, 1);
+      if (final_ip == 0) {
+        end_op();
+        return -1;
+      }
+      ip = final_ip;//更新inode
+    }
     if(ip->type == T_DIR && omode != O_RDONLY){
       iunlockput(ip);
       end_op();
@@ -501,5 +537,31 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+//在目标path创建一个symlink文件，文件内写入指向的path
+uint64
+sys_symlink(void)
+{
+  //获取参数
+  char path[MAXPATH];
+  char target[MAXPATH];
+  argstr(0, target, MAXPATH);
+  argstr(1, path, MAXPATH);
+
+  struct inode *ip;
+
+  begin_op();
+  ip = create(path, T_SYMLINK, 0, 0);//在指定目录创建symlink类型文件
+  if(ip == 0){
+    end_op();
+    return -1;
+  }
+  writei(ip, 0, (uint64)target, 0, strlen(target));
+  
+  iunlockput(ip);
+
+  end_op();
   return 0;
 }

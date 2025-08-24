@@ -384,6 +384,7 @@ bmap(struct inode *ip, uint bn)
 {
   uint addr, *a;
   struct buf *bp;
+  struct buf *bp1, *bp2;
 
   if(bn < NDIRECT){
     if((addr = ip->addrs[bn]) == 0){
@@ -416,7 +417,41 @@ bmap(struct inode *ip, uint bn)
     brelse(bp);
     return addr;
   }
+  bn -= NINDIRECT;
 
+  if(bn < N2INDIRECT){
+    int N_place = bn/NINDIRECT;//要访问的一级间接块在二级间接块的位置
+    int D_place = bn % NINDIRECT;//要访问的直接块在一级间接块的位置
+    //加载二级间接块，如果不存在就分配
+    if((addr = ip->addrs[NDIRECT + 1]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0){
+        return 0;
+      }
+      ip->addrs[NDIRECT + 1] = addr;
+    }
+    bp1 = bread(ip->dev, addr);//读取二级间接块
+    a = (uint*)bp1->data;
+    if((addr = a[N_place]) == 0){//加载一级间接块，如果不存在就分配
+      addr = balloc(ip->dev);
+      if(addr){
+        a[N_place] = addr;
+        log_write(bp1);
+      }
+    }
+    brelse(bp1);
+    bp2 = bread(ip->dev, addr);//读取一级间接块
+    a = (uint*)bp2->data;
+    if((addr = a[D_place]) == 0){//加载直接块，如果不存在就分配
+      addr = balloc(ip->dev);
+      if(addr){
+        a[D_place] = addr;
+        log_write(bp2);
+      }
+    }
+    brelse(bp2);
+    return addr;
+  }
   panic("bmap: out of range");
 }
 
@@ -425,9 +460,9 @@ bmap(struct inode *ip, uint bn)
 void
 itrunc(struct inode *ip)
 {
-  int i, j;
-  struct buf *bp;
-  uint *a;
+  int i, j, k;
+  struct buf *bp, *bp2;
+  uint *a, *b;
 
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
@@ -446,6 +481,27 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  if(ip->addrs[NDIRECT+1]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT + 1]);
+    a = (uint*)bp->data;
+    for(j = 0; j < NINDIRECT; j++){
+      if(a[j]){
+        bp2 = bread(ip->dev, a[j]);
+        b = (uint*)bp2->data;
+        for(k = 0; k < NINDIRECT;k++){
+          if(b[k]){
+            bfree(ip->dev, b[k]);
+          }
+        }
+        brelse(bp2);
+        bfree(ip->dev, a[j]);
+      }
+    }
+    brelse(bp);
+    bfree(ip->dev, ip->addrs[NDIRECT + 1]);
+    ip->addrs[NDIRECT + 1] = 0;
   }
 
   ip->size = 0;
